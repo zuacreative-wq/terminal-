@@ -1,3 +1,4 @@
+
 name: Build INFIN8 Terminal Hub APK
 
 on:
@@ -19,20 +20,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate or extract Android Gradle project
+      - name: Locate or extract Android project
         id: locate
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT=""
+
+          # Check for an already extracted project
           if [[ -f settings.gradle.kts || -f settings.gradle ]]; then
             ROOT="$PWD"
           else
-            FOUND="$(find . -maxdepth 5 \
+            FOUND="$(find . -maxdepth 6 \
               \( -name settings.gradle.kts -o -name settings.gradle \) \
               -not -path './.git/*' \
-              -not -path './.gradle/*' \
               | sort | head -n 1 || true)"
 
             if [[ -n "$FOUND" ]]; then
@@ -40,22 +42,25 @@ jobs:
             fi
           fi
 
+          # Extract a ZIP if no project directory was found
           if [[ -z "$ROOT" ]]; then
-            mapfile -t ARCHIVES < <(find . -maxdepth 4 -type f -iname '*.zip' \
-              -not -path './.git/*' | sort)
+            mapfile -t ARCHIVES < <(
+              find . -maxdepth 4 -type f -iname '*.zip' \
+                -not -path './.git/*' | sort
+            )
 
             if [[ "${#ARCHIVES[@]}" -eq 0 ]]; then
-              echo "::error::No Gradle project or ZIP archive found."
+              echo "::error::No Android project or ZIP archive found."
               exit 1
             fi
 
             EXTRACT_DIR="$RUNNER_TEMP/infin8-android-project"
-            mkdir -p "$EXTRACT_DIR"
 
             for ARCHIVE in "${ARCHIVES[@]}"; do
-              echo "Checking archive: $ARCHIVE"
+              echo "Checking: $ARCHIVE"
+
               if ! unzip -t "$ARCHIVE" >/dev/null 2>&1; then
-                echo "::warning::Skipping invalid ZIP: $ARCHIVE"
+                echo "::warning::Invalid ZIP: $ARCHIVE"
                 continue
               fi
 
@@ -65,3 +70,130 @@ jobs:
               fi
 
               rm -rf "$EXTRACT_DIR"
+              mkdir -p "$EXTRACT_DIR"
+              unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+
+              FOUND="$(find "$EXTRACT_DIR" -maxdepth 8 \
+                \( -name settings.gradle.kts -o -name settings.gradle \) \
+                | sort | head -n 1 || true)"
+
+              if [[ -n "$FOUND" ]]; then
+                ROOT="$(cd "$(dirname "$FOUND")" && pwd)"
+                echo "Selected project: $ROOT"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "$ROOT" ]]; then
+            echo "::error::Android Gradle project could not be located."
+            exit 1
+          fi
+
+          echo "project_dir=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Project root: $ROOT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses and install packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" \
+              -type f -name sdkmanager | sort | tail -n 1)"
+          fi
+
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager not found."
+            exit 1
+          fi
+
+          python3 - "$SDKMANAGER" <<'PY'
+          import subprocess
+          import sys
+
+          result = subprocess.run(
+              [sys.argv[1], "--licenses"],
+              input="y\n" * 200,
+              text=True
+          )
+          if result.returncode != 0:
+              raise SystemExit(result.returncode)
+          PY
+
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Prepare Gradle Wrapper
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f gradlew ]]; then
+            gradle wrapper --gradle-version 8.13 \
+              --distribution-type bin --no-daemon
+          fi
+
+          chmod +x ./gradlew
+          ./gradlew --version --no-daemon
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./gradlew assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      - name: Find and verify APK
+        id: apk
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$(find . -type f \
+            -path '*/build/outputs/apk/debug/*.apk' \
+            -not -path '*/.gradle/*' \
+            | sort | head -n 1 || true)"
+
+          if [[ -z "$APK" || ! -f "$APK" ]]; then
+            echo "::error::Debug APK was not generated."
+            find . -type d -path '*/build/outputs/*' -print || true
+            exit 1
+          fi
+
+          echo "apk_path=$PWD/${APK#./}" >> "$GITHUB_OUTPUT"
+
+          echo "APK successfully generated:"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-Terminal-Hub-Debug-APK
+          path: ${{ steps.apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 14
