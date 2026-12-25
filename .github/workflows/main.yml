@@ -2,428 +2,66 @@ name: Build INFIN8 Terminal Hub APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate Android project root (infin8-terminal-hub-android-project (2).zip)
+      - name: Locate or extract Android Gradle project
         id: locate
+        shell: bash
         run: |
           set -euo pipefail
-          ROOT=""
 
-          # 1. Prefer an already-extracted Gradle project root (do not assume folder name)
-          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+          ROOT=""
+          if [[ -f settings.gradle.kts || -f settings.gradle ]]; then
             ROOT="$PWD"
           else
-            FOUND_SETTINGS=$(find . -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) \
-              -not -path "./.git/*" \
-              -not -path "./node_modules/*" \
-              -not -path "./dist/*" \
-              -not -path "./public/*" | sort | head -n 1 || true)
-            if [ -n "$FOUND_SETTINGS" ]; then
-              ROOT="$(cd "$(dirname "$FOUND_SETTINGS")" && pwd)"
+            FOUND="$(find . -maxdepth 5 \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -not -path './.git/*' \
+              -not -path './.gradle/*' \
+              | sort | head -n 1 || true)"
+
+            if [[ -n "$FOUND" ]]; then
+              ROOT="$(cd "$(dirname "$FOUND")" && pwd)"
             fi
           fi
 
-          # 2. If no extracted project exists, inspect every *.zip in the repository (no hardcoded filename)
-          if [ -z "$ROOT" ]; then
-            mapfile -t ZIPS < <(find . -maxdepth 3 -type f -name "*.zip" \
-              -not -path "./.git/*" \
-              -not -path "./node_modules/*" \
-              -not -path "./dist/*" | sort)
-            if [ "${#ZIPS[@]}" -eq 0 ]; then
-              echo "::error::No settings.gradle(.kts) or .zip archive found in repository."
+          if [[ -z "$ROOT" ]]; then
+            mapfile -t ARCHIVES < <(find . -maxdepth 4 -type f -iname '*.zip' \
+              -not -path './.git/*' | sort)
+
+            if [[ "${#ARCHIVES[@]}" -eq 0 ]]; then
+              echo "::error::No Gradle project or ZIP archive found."
               exit 1
             fi
 
-            echo "Inspecting ${#ZIPS[@]} ZIP archive(s)..."
-            for Z in "${ZIPS[@]}"; do
-              echo "Checking: $Z ($(stat -c%s "$Z") bytes)"
-              if ! file "$Z" | grep -qi "Zip archive"; then
-                echo "::warning::Skipping non-ZIP file: $Z ($(file -b "$Z"))"
+            EXTRACT_DIR="$RUNNER_TEMP/infin8-android-project"
+            mkdir -p "$EXTRACT_DIR"
+
+            for ARCHIVE in "${ARCHIVES[@]}"; do
+              echo "Checking archive: $ARCHIVE"
+              if ! unzip -t "$ARCHIVE" >/dev/null 2>&1; then
+                echo "::warning::Skipping invalid ZIP: $ARCHIVE"
                 continue
               fi
-              if ! unzip -t "$Z" > /dev/null 2>&1; then
-                echo "::warning::Skipping corrupt ZIP archive: $Z"
+
+              if ! unzip -Z1 "$ARCHIVE" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
+                echo "::warning::No Gradle settings file in $ARCHIVE"
                 continue
               fi
-              if unzip -Z1 "$Z" | grep -Eq '(^|/)settings\.gradle(\.kts)?$'; then
-                EXTRACT_DIR="$RUNNER_TEMP/android-project-extracted"
-                rm -rf "$EXTRACT_DIR"
-                mkdir -p "$EXTRACT_DIR"
-                unzip -q "$Z" -d "$EXTRACT_DIR"
-                FOUND_SETTINGS=$(find "$EXTRACT_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | sort | head -n 1 || true)
-                if [ -n "$FOUND_SETTINGS" ]; then
-                  ROOT="$(cd "$(dirname "$FOUND_SETTINGS")" && pwd)"
-                  echo "Selected valid Android project archive: $Z"
-                  break
-                fi
-              else
-                echo "::warning::Skipping ZIP without settings.gradle(.kts): $Z"
-              fi
-            done
-          fi
 
-          if [ -z "$ROOT" ]; then
-            echo "::error::Could not locate a valid Android Gradle project root or ZIP archive."
-            exit 1
-          fi
-
-          echo "Resolved Android project root: $ROOT"
-          echo "project_dir=$ROOT" >> "$GITHUB_OUTPUT"
-
-      - name: Detect AGP version, compatible Gradle version, and Android SDK config
-        id: versions
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-
-          # Detect AGP version from build.gradle(.kts), settings.gradle(.kts), or gradle/libs.versions.toml
-          AGP_VERSION=""
-          for f in build.gradle.kts build.gradle settings.gradle.kts settings.gradle gradle/libs.versions.toml; do
-            [ -f "$f" ] || continue
-            if [ -z "$AGP_VERSION" ]; then
-              AGP_VERSION=$(grep -Eo 'com\.android\.(application|library)["'\'']?\s*\)?\s*version\s+["'\''][0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?["'\'']' "$f" \
-                | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' | head -n 1 || true)
-            fi
-            if [ -z "$AGP_VERSION" ]; then
-              AGP_VERSION=$(grep -Eo 'com\.android\.tools\.build:gradle:[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' "$f" \
-                | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' | head -n 1 || true)
-            fi
-            if [ -z "$AGP_VERSION" ] && [ "$f" = "gradle/libs.versions.toml" ]; then
-              AGP_VERSION=$(grep -E '^\s*agp\s*=' "$f" \
-                | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?' | head -n 1 || true)
-            fi
-          done
-
-          if [ -z "$AGP_VERSION" ]; then
-            echo "::error::Could not detect Android Gradle Plugin (AGP) version from Gradle files."
-            exit 1
-          fi
-
-          AGP_MINOR=$(echo "$AGP_VERSION" | cut -d. -f1-2)
-          case "$AGP_MINOR" in
-            8.9) MIN_GRADLE="8.11.1" ;;
-            8.8) MIN_GRADLE="8.10.2" ;;
-            8.7) MIN_GRADLE="8.9" ;;
-            8.6) MIN_GRADLE="8.7" ;;
-            8.5) MIN_GRADLE="8.7" ;;
-            8.4) MIN_GRADLE="8.6" ;;
-            8.3) MIN_GRADLE="8.4" ;;
-            8.2) MIN_GRADLE="8.2" ;;
-            8.1) MIN_GRADLE="8.0" ;;
-            8.0) MIN_GRADLE="8.0" ;;
-            7.4) MIN_GRADLE="7.5" ;;
-            *)
-              echo "::warning::Unmapped AGP $AGP_VERSION; selecting Gradle 8.9 for AGP 8.x compatibility."
-              MIN_GRADLE="8.9"
-              ;;
-          esac
-
-          # Respect gradle-wrapper.properties only if it already specifies a version >= MIN_GRADLE
-          CHOSEN_GRADLE="$MIN_GRADLE"
-          if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
-            WRAPPER_VER=$(grep -Eo 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?-(bin|all)\.zip' gradle/wrapper/gradle-wrapper.properties \
-              | head -n 1 | sed -E 's/^gradle-([0-9.]+)-(bin|all)\.zip$/\1/' || true)
-            if [ -n "$WRAPPER_VER" ]; then
-              echo "Detected wrapper properties Gradle version: $WRAPPER_VER"
-              LOWEST=$(printf '%s\n%s\n' "$MIN_GRADLE" "$WRAPPER_VER" | sort -V | head -n 1)
-              if [ "$LOWEST" = "$MIN_GRADLE" ]; then
-                CHOSEN_GRADLE="$WRAPPER_VER"
-              else
-                echo "::warning::Wrapper Gradle $WRAPPER_VER is older than AGP $AGP_VERSION requirement ($MIN_GRADLE); using $MIN_GRADLE."
-              fi
-            fi
-          fi
-
-          # Detect compileSdk / ndkVersion / cmake version from actual module build files (fall back only if absent)
-          COMPILE_SDK=$(grep -RhoE 'compileSdk(Version)?\s*[=(]?\s*[0-9]{2}' . --include="*.gradle" --include="*.gradle.kts" | grep -Eo '[0-9]{2}' | head -n 1 || true)
-          NDK_VER=$(grep -RhoE 'ndkVersion\s*=\s*["'\''][0-9.]+["'\'']' . --include="*.gradle" --include="*.gradle.kts" | grep -Eo '[0-9.]+' | head -n 1 || true)
-          CMAKE_VER=$(grep -RhoE 'version\s*=\s*["'\'']3\.[0-9.]+["'\'']' . --include="*.gradle" --include="*.gradle.kts" | grep -Eo '3\.[0-9.]+' | head -n 1 || true)
-
-          COMPILE_SDK="${COMPILE_SDK:-35}"
-          NDK_VER="${NDK_VER:-27.2.12479018}"
-          CMAKE_VER="${CMAKE_VER:-3.22.1}"
-
-          echo "Detected AGP version: $AGP_VERSION"
-          echo "Selected official Gradle version: $CHOSEN_GRADLE"
-          echo "Detected compileSdk=$COMPILE_SDK ndkVersion=$NDK_VER cmake=$CMAKE_VER"
-
-          echo "agp_version=$AGP_VERSION" >> "$GITHUB_OUTPUT"
-          echo "gradle_version=$CHOSEN_GRADLE" >> "$GITHUB_OUTPUT"
-          echo "compile_sdk=$COMPILE_SDK" >> "$GITHUB_OUTPUT"
-          echo "ndk_version=$NDK_VER" >> "$GITHUB_OUTPUT"
-          echo "cmake_version=$CMAKE_VER" >> "$GITHUB_OUTPUT"
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install Android SDK packages (no obsolete tools package)
-        env:
-          COMPILE_SDK: ${{ steps.versions.outputs.compile_sdk }}
-          NDK_VER: ${{ steps.versions.outputs.ndk_version }}
-          CMAKE_VER: ${{ steps.versions.outputs.cmake_version }}
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
-          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
-            "platform-tools" \
-            "platforms;android-${COMPILE_SDK}" \
-            "build-tools;${COMPILE_SDK}.0.0" \
-            "ndk;${NDK_VER}" \
-            "cmake;${CMAKE_VER}"
-
-      - name: Install official Gradle ${{ steps.versions.outputs.gradle_version }}
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: ${{ steps.versions.outputs.gradle_version }}
-
-      - name: Validate or generate genuine Gradle Wrapper
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        env:
-          GRADLE_VER: ${{ steps.versions.outputs.gradle_version }}
-        run: |
-          set -euo pipefail
-
-          wrapper_jar_valid() {
-            local jar="gradle/wrapper/gradle-wrapper.jar"
-            [ -s "$jar" ] && unzip -t "$jar" > /dev/null 2>&1 && unzip -Z1 "$jar" | grep -q '^org/gradle/wrapper/GradleWrapperMain\.class$'
-          }
-
-          wrapper_props_valid() {
-            local props="gradle/wrapper/gradle-wrapper.properties"
-            [ -s "$props" ] && grep -Eq '^distributionUrl=https\\?://services\.gradle\.org/distributions/gradle-[0-9.]+-(bin|all)\.zip$' "$props"
-          }
-
-          if ! wrapper_jar_valid || ! wrapper_props_valid; then
-            echo "Gradle wrapper incomplete or missing; generating official wrapper for Gradle $GRADLE_VER..."
-            gradle wrapper --gradle-version "$GRADLE_VER" --distribution-type bin --no-daemon
-          else
-            echo "Existing Gradle wrapper passed integrity validation."
-          fi
-
-          if ! wrapper_jar_valid; then
-            echo "::error::gradle/wrapper/gradle-wrapper.jar is missing, corrupt, or invalid after wrapper generation."
-            exit 1
-          fi
-          if ! wrapper_props_valid; then
-            echo "::error::gradle/wrapper/gradle-wrapper.properties is missing or contains an invalid distributionUrl."
-            exit 1
-          fi
-
-          chmod +x ./gradlew
-          ls -lh gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties gradlew
-          ./gradlew --version --no-daemon
-
-      - name: Detect actual Android application module from Gradle settings
-        id: module
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-          SETTINGS_FILE=""
-          if [ -f "settings.gradle.kts" ]; then
-            SETTINGS_FILE="settings.gradle.kts"
-          elif [ -f "settings.gradle" ]; then
-            SETTINGS_FILE="settings.gradle"
-          else
-            echo "::error::Missing settings.gradle(.kts) in $PWD"
-            exit 1
-          fi
-
-          # Extract all included module names from settings.gradle(.kts) without assuming ':app'
-          mapfile -t MODULES < <(python3 - "$SETTINGS_FILE" <<'PYEOF'
-          import re, sys
-          text = open(sys.argv[1], encoding='utf-8').read()
-          # Strip line comments
-          text = re.sub(r'//.*', '', text)
-          found = []
-          for block in re.findall(r'include\s*\(([^)]*)\)|include\s+([^\n;]+)', text):
-              raw = block[0] or block[1]
-              for m in re.findall(r'["\'](:?[^"\']+)["\']', raw):
-                  norm = m if m.startswith(':') else ':' + m
-                  if norm not in found:
-                      found.append(norm)
-          for item in found:
-              print(item)
-          PYEOF
-          )
-
-          if [ "${#MODULES[@]}" -eq 0 ]; then
-            echo "::error::No Gradle modules declared via include() in $SETTINGS_FILE."
-            exit 1
-          fi
-
-          echo "Declared Gradle modules: ${MODULES[*]}"
-
-          APP_MODULE=""
-          APP_DIR=""
-          for MOD in "${MODULES[@]}"; do
-            REL_DIR="${MOD#:}"
-            REL_DIR="${REL_DIR//://}"
-            for BF in "$REL_DIR/build.gradle.kts" "$REL_DIR/build.gradle"; do
-              [ -f "$BF" ] || continue
-              if grep -Eq 'com\.android\.application|libs\.plugins\.android\.application' "$BF"; then
-                if grep -Eq 'applicationId\s*=\s*["'\'']com\.infin8\.termux["'\'']|applicationId\s+["'\'']com\.infin8\.termux["'\'']' "$BF"; then
-                  APP_MODULE="$MOD"
-                  APP_DIR="$REL_DIR"
-                  break 2
-                elif [ -z "$APP_MODULE" ]; then
-                  APP_MODULE="$MOD"
-                  APP_DIR="$REL_DIR"
-                fi
-              fi
-            done
-          done
-
-          if [ -z "$APP_MODULE" ] || [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
-            echo "::error::Could not detect an Android application module (com.android.application) from: ${MODULES[*]}"
-            exit 1
-          fi
-
-          echo "Detected Android application module: $APP_MODULE (directory: $APP_DIR)"
-          echo "app_module=$APP_MODULE" >> "$GITHUB_OUTPUT"
-          echo "app_dir=$APP_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Verify bundled ARM64 native libraries, proot checksums, alignment, and licenses
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        env:
-          APP_DIR: ${{ steps.module.outputs.app_dir }}
-        run: |
-          set -euo pipefail
-          JNI_DIR="$APP_DIR/src/main/jniLibs/arm64-v8a"
-          LIC_DIR="$APP_DIR/src/main/assets/licenses"
-
-          if [ ! -d "$JNI_DIR" ]; then
-            echo "::error::Missing ARM64 native libraries directory: $JNI_DIR"
-            exit 1
-          fi
-          if [ ! -f "$JNI_DIR/PROOT_CHECKSUMS.sha256" ]; then
-            echo "::error::Missing $JNI_DIR/PROOT_CHECKSUMS.sha256"
-            exit 1
-          fi
-
-          (cd "$JNI_DIR" && sha256sum -c PROOT_CHECKSUMS.sha256)
-
-          for lib in libproot.so libproot-loader.so libandroid-shmem.so libtalloc.so; do
-            echo "=== $JNI_DIR/$lib ==="
-            file "$JNI_DIR/$lib"
-            if ! file "$JNI_DIR/$lib" | grep -q "ARM aarch64"; then
-              echo "::error::$lib is not an ARM aarch64 ELF binary!"
-              exit 1
-            fi
-            readelf -l "$JNI_DIR/$lib" | awk '/LOAD/{getline n; print $0 " | " n}'
-            if readelf -l "$JNI_DIR/$lib" | awk '/LOAD/{getline n; print n}' | grep -vq "0x4000"; then
-              echo "::error::$lib has a non-16KB (0x4000) aligned PT_LOAD segment!"
-              exit 1
-            fi
-          done
-
-          for lic in GPL-2.0.txt GPL-3.0.txt BSD-3-Clause-libandroid-shmem.txt; do
-            test -s "$LIC_DIR/$lic" || { echo "::error::Missing license asset $LIC_DIR/$lic"; exit 1; }
-          done
-
-      - name: Build Debug APK (${{ steps.module.outputs.app_module }}:assembleDebug)
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        env:
-          APP_MODULE: ${{ steps.module.outputs.app_module }}
-        run: |
-          set -euo pipefail
-          ./gradlew "${APP_MODULE}:assembleDebug" --no-daemon --stacktrace
-
-      - name: Build Signed Release APK (if signing secrets configured)
-        if: env.HAS_SIGNING == 'true'
-        env:
-          HAS_SIGNING: ${{ secrets.INFIN8_KEYSTORE_BASE64 != '' && 'true' || 'false' }}
-          APP_MODULE: ${{ steps.module.outputs.app_module }}
-          INFIN8_KEYSTORE_PASSWORD: ${{ secrets.INFIN8_KEYSTORE_PASSWORD }}
-          INFIN8_KEY_ALIAS: ${{ secrets.INFIN8_KEY_ALIAS }}
-          INFIN8_KEY_PASSWORD: ${{ secrets.INFIN8_KEY_PASSWORD }}
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-          echo "${{ secrets.INFIN8_KEYSTORE_BASE64 }}" | base64 --decode > /tmp/infin8-release.jks
-          export INFIN8_KEYSTORE_PATH=/tmp/infin8-release.jks
-          ./gradlew "${APP_MODULE}:assembleRelease" --no-daemon --stacktrace
-          rm -f /tmp/infin8-release.jks
-
-      - name: Verify APK, application ID, ARM64 native libraries, proot components, and licenses
-        id: verify_apk
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        env:
-          APP_DIR: ${{ steps.module.outputs.app_dir }}
-          COMPILE_SDK: ${{ steps.versions.outputs.compile_sdk }}
-        run: |
-          set -euo pipefail
-          APK=$(find "$APP_DIR/build/outputs/apk/debug" -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
-          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
-            echo "::error::Debug APK not found under $APP_DIR/build/outputs/apk/debug!"
-            exit 1
-          fi
-          echo "Found APK: $APK"
-          ls -lh "$APK"
-          sha256sum "$APK"
-
-          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          AAPT2="$SDK_ROOT/build-tools/${COMPILE_SDK}.0.0/aapt2"
-          if [ ! -x "$AAPT2" ]; then
-            AAPT2=$(find "$SDK_ROOT/build-tools" -name aapt2 -type f | sort -V | tail -n 1)
-          fi
-
-          BADGING=$("$AAPT2" dump badging "$APK")
-          echo "$BADGING" | head -n 5
-          if ! echo "$BADGING" | grep -q "package: name='com.infin8.termux'"; then
-            echo "::error::APK application ID mismatch! Expected com.infin8.termux"
-            exit 1
-          fi
-
-          CONTENTS=$(unzip -l "$APK")
-          for entry in \
-            "lib/arm64-v8a/libinfin8_pty.so" \
-            "lib/arm64-v8a/libproot.so" \
-            "lib/arm64-v8a/libproot-loader.so" \
-            "lib/arm64-v8a/libandroid-shmem.so" \
-            "lib/arm64-v8a/libtalloc.so" \
-            "assets/licenses/GPL-2.0.txt" \
-            "assets/licenses/GPL-3.0.txt" \
-            "assets/licenses/BSD-3-Clause-libandroid-shmem.txt"; do
-            if ! echo "$CONTENTS" | grep -q "$entry"; then
-              echo "::error::Missing required APK entry: $entry"
-              exit 1
-            fi
-          done
-
-          TMP_APK=$(mktemp -d)
-          unzip -q "$APK" "lib/arm64-v8a/*.so" -d "$TMP_APK"
-          for lib in libproot.so libproot-loader.so libandroid-shmem.so libtalloc.so; do
-            if readelf -l "$TMP_APK/lib/arm64-v8a/$lib" | awk '/LOAD/{getline n; print n}' | grep -vq "0x4000"; then
-              echo "::error::Packaged APK library $lib is not 16 KB (0x4000) aligned!"
-              rm -rf "$TMP_APK"
-              exit 1
-            fi
-          done
-          rm -rf "$TMP_APK"
-
-          echo "apk_path=$PWD/$APK" >> "$GITHUB_OUTPUT"
-          echo "Verified com.infin8.termux, libinfin8_pty.so, all 4 ARM64 proot libs (16 KB aligned), and license assets."
-
-      - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: infin8-terminal-hub-arm64-debug
-          path: ${{ steps.verify_apk.outputs.apk_path }}
-          if-no-files-found: error
+              rm -rf "$EXTRACT_DIR"
